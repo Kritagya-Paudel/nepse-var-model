@@ -1,0 +1,21 @@
+# Generated reports and plots
+*.pdf
+*.png
+
+# Portfolio data (sensitive)
+Book1.csv
+*.csv
+
+# Price data directory
+nepse_data/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Claude internal
+.claude/

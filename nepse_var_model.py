@@ -399,7 +399,8 @@ def print_summary(var_results, comp_var_dollar, comp_pct, tickers, weights,
 
 # ── 11. Plot ──────────────────────────────────────────────────────────────────
 def plot_results(hist_port_returns, mc_port_returns, var_results,
-                 tickers, comp_var_dollar, comp_pct, portfolio_val, confidence, horizon):
+                 tickers, comp_var_dollar, comp_pct, portfolio_val, confidence, horizon,
+                 csv_stem=None):
 
     sns.set_theme(style="darkgrid", palette="muted")
     fig = plt.figure(figsize=(20, 12))
@@ -550,10 +551,136 @@ def plot_results(hist_port_returns, mc_port_returns, var_results,
         color="white", fontsize=14, fontweight="bold", y=0.98
     )
     plt.subplots_adjust(top=0.92, hspace=0.4, wspace=0.4, bottom=0.05)
-    output_path = _SCRIPT_DIR / f"nepse_portfolio_var_{date.today().strftime('%Y%m%d')}.png"
+    _tag        = f"_{csv_stem}" if csv_stem else ""
+    output_path = _SCRIPT_DIR / f"nepse_portfolio_var{_tag}_{date.today().strftime('%Y%m%d')}.png"
     fig.savefig(output_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print(f"\nPlot saved → {output_path}")
     return fig
+
+# ── Data Pipeline ────────────────────────────────────────────────────────────
+def run_data_pipeline(csv_path: Path):
+    """Ensure nepse_data/TICKER.csv is current for every ticker in the portfolio.
+
+    Steps:
+      1. Read all listed non-CEMF tickers from the portfolio CSV.
+      2. Classify each as NEW (no file), STALE (file behind last trading day), or OK.
+      3. Download all NEW + STALE tickers in one pass.
+      4. Update NEPSE_MF_INDEX.csv with the same logic.
+    """
+    try:
+        from download_nepse_data import (
+            read_portfolio_tickers, is_stale, make_session, fetch_company_map,
+            download_all, fetch_mf_index, fetch_new_mf_rows, merge_and_save,
+            DELAY_SEC, DATA_DIR as _DD,
+        )
+        import time as _time
+    except ImportError:
+        print("  download_nepse_data.py not found — skipping data pipeline.\n")
+        return
+
+    sep = "─" * 58
+    print(f"\n{sep}")
+    print("  DATA PIPELINE  (checking / downloading price data)")
+    print(f"{sep}\n")
+
+    _DD.mkdir(exist_ok=True)
+
+    # Step 1 — read tickers from the chosen portfolio CSV
+    tickers = read_portfolio_tickers(csv_path)
+    if not tickers:
+        print("  No tickers found in portfolio CSV — skipping data pipeline.\n")
+        return
+    print(f"  {len(tickers)} non-CEMF listed tickers in portfolio\n")
+
+    # Step 2 — classify each ticker
+    new_t, stale_t, fresh_t = [], [], []
+    for t in tickers:
+        p = _DD / f"{t}.csv"
+        if not p.exists():
+            new_t.append(t)
+        else:
+            stale, _ = is_stale(p)
+            (stale_t if stale else fresh_t).append(t)
+
+    for t in new_t:
+        print(f"  NEW TICKER: {t} — downloading …")
+
+    to_dl = new_t + stale_t
+
+    # Step 4 preview — also check the MF index
+    mf_path          = _DD / "NEPSE_MF_INDEX.csv"
+    mf_stale, mf_latest = is_stale(mf_path)
+
+    # Connect only when something actually needs fetching
+    session = xsrf = cmap = None
+    if to_dl or mf_stale:
+        if not to_dl:
+            print(f"  All {len(fresh_t)} tickers are up to date.")
+        else:
+            print(f"  {len(fresh_t)} OK,  {len(stale_t)} stale,  {len(new_t)} new\n")
+        print("Connecting to sharesansar.com …")
+        try:
+            session, xsrf = make_session()
+            if not xsrf:
+                raise RuntimeError("Could not obtain XSRF token.")
+            print(f"  Session ready\n")
+        except Exception as e:
+            print(f"  ERROR: {e}\n  Skipping downloads — model will use cached data.\n")
+    else:
+        print(f"  All {len(fresh_t)} tickers are up to date.")
+
+    # Step 3 — download NEW + STALE tickers
+    n_upd = n_dl = n_fail = 0
+    if to_dl and session:
+        print("Fetching company list …")
+        try:
+            cmap = fetch_company_map(session)
+        except Exception as e:
+            print(f"  ERROR fetching company map: {e}\n")
+            cmap = {}
+
+        if cmap:
+            _, updated, downloaded, failed, not_found = download_all(
+                to_dl, session, xsrf, cmap, force=False,
+            )
+            n_upd  = len(updated)
+            n_dl   = len(downloaded)
+            n_fail = len(failed) + len(not_found)
+
+    # Step 4 — MF index
+    if mf_stale and session:
+        _time.sleep(DELAY_SEC)
+        try:
+            if mf_path.exists() and mf_latest is not None:
+                print(f"\nUpdating NEPSE_MF_INDEX.csv (since {mf_latest}) …")
+                mf_new = fetch_new_mf_rows(session, xsrf, mf_latest)
+                if mf_new.empty:
+                    print("  ✓ fresh  (no new rows since last update)")
+                else:
+                    merge_and_save(mf_path, mf_new)
+                    print(f"  ✓ updated  (+{len(mf_new)} rows → "
+                          f"{mf_new['Date'].iloc[-1].date()})")
+            else:
+                print(f"\nDownloading NEPSE_MF_INDEX.csv …")
+                mf_df = fetch_mf_index(session, xsrf)
+                if mf_df.empty:
+                    print("  ✗  No data returned")
+                else:
+                    mf_df.to_csv(mf_path, index=False, date_format="%Y-%m-%d")
+                    print(f"  ✓  {len(mf_df)} rows saved")
+        except Exception as e:
+            print(f"  ✗  MF index error: {e}")
+    elif not mf_stale:
+        print(f"\n  NEPSE_MF_INDEX.csv  ✓ fresh  ({mf_latest})")
+
+    # Summary
+    print(f"\n  Data pipeline complete:")
+    print(f"    Fresh (skipped) : {len(fresh_t):>3} tickers")
+    print(f"    Updated         : {n_upd:>3} tickers")
+    print(f"    New downloads   : {n_dl:>3} tickers")
+    print(f"    Failed          : {n_fail:>3} tickers")
+    print()
+
 
 # ── Terminal Report PDF ───────────────────────────────────────────────────────
 def build_terminal_report(
@@ -1027,6 +1154,8 @@ def main():
 
     csv_path = find_portfolio_csv(_SCRIPT_DIR)
 
+    run_data_pipeline(csv_path)
+
     print("Loading portfolio …")
     portfolio_df, total_val = load_portfolio(csv_path)
     initial_total_val = total_val
@@ -1106,7 +1235,8 @@ def main():
                   port_mu, port_vol, total_val, CONFIDENCE, HORIZON_DAYS)
 
     daily_fig = plot_results(hist_port_returns, mc_port_returns, var_results,
-                              tickers, comp_var_dollar, comp_pct, total_val, CONFIDENCE, HORIZON_DAYS)
+                              tickers, comp_var_dollar, comp_pct, total_val, CONFIDENCE, HORIZON_DAYS,
+                              csv_stem=csv_path.stem)
 
     print("\n" + "═"*66)
     print("  Running GARCH(1,1)-t 21-Day VaR model ...")
@@ -1124,7 +1254,8 @@ def main():
     )
 
     today    = date.today().strftime("%Y%m%d")
-    pdf_path = _SCRIPT_DIR / f"nepse_var_report_{today}.pdf"
+    stem     = csv_path.stem
+    pdf_path = _SCRIPT_DIR / f"nepse_var_report_{stem}_{today}.pdf"
     with PdfPages(pdf_path) as pdf:
         pdf.savefig(daily_fig)
         pdf.savefig(garch_fig)
@@ -1134,7 +1265,7 @@ def main():
 
     # Build terminal report PDF
     sys.stdout = logger._stdout   # restore before any PDF I/O errors surface
-    term_pdf   = _SCRIPT_DIR / f"nepse_terminal_report_{today}.pdf"
+    term_pdf   = _SCRIPT_DIR / f"nepse_terminal_report_{stem}_{today}.pdf"
     build_terminal_report(
         report_date_str    = today,
         csv_name           = csv_path.name,

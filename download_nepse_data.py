@@ -303,17 +303,22 @@ def fetch_mf_index(session: requests.Session, xsrf: str) -> pd.DataFrame:
     return df[["Date", "Close"]]
 
 # ── 5. Read portfolio tickers from CSV ───────────────────────────────────────
-def read_portfolio_tickers() -> list[str]:
-    csvs = sorted(
-        f for f in _SCRIPT_DIR.glob("*.csv")
-        if f.name.upper() != "NEPSE_MF_INDEX.CSV"
-    )
-    if not csvs:
-        return []
+def read_portfolio_tickers(csv_path: Path = None) -> list[str]:
+    """Return sorted list of listed non-CEMF tickers from a portfolio CSV.
 
-    csv_path = csvs[0]
-    if len(csvs) > 1:
-        print(f"  Multiple CSVs found; reading tickers from: {csv_path.name}")
+    If csv_path is provided, read that file directly.
+    Otherwise scan _SCRIPT_DIR for *.csv files (original standalone behaviour).
+    """
+    if csv_path is None:
+        csvs = sorted(
+            f for f in _SCRIPT_DIR.glob("*.csv")
+            if f.name.upper() != "NEPSE_MF_INDEX.CSV"
+        )
+        if not csvs:
+            return []
+        csv_path = csvs[0]
+        if len(csvs) > 1:
+            print(f"  Multiple CSVs found; reading tickers from: {csv_path.name}")
 
     raw = pd.read_csv(csv_path, header=None, dtype=str)
     header_row = None

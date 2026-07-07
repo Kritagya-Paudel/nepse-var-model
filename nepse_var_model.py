@@ -9,6 +9,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import re
+import shutil
 import subprocess
 import sys
 from datetime import date, datetime
@@ -130,6 +131,15 @@ def _clean_number(val) -> float:
     except ValueError:
         return 0.0
 
+def get_latest_price(ticker: str, data_dir: Path):
+    """Latest available closing price for `ticker`, or None if no price file exists."""
+    fpath = data_dir / f"{ticker}.csv"
+    if not fpath.exists():
+        return None
+    df = pd.read_csv(fpath, parse_dates=["Date"])
+    df = df.sort_values("Date")
+    return float(df["Close"].iloc[-1])
+
 def load_portfolio(csv_path: Path):
     raw = pd.read_csv(csv_path, header=None, dtype=str)
     header_row = None
@@ -171,28 +181,54 @@ def load_portfolio(csv_path: Path):
 
     ticker_col    = _find_col("shares", "investment", require_all=True)
     kitta_col     = _find_col("kitta", "balance")
-    valuation_col = _find_col("valuation", "current val")
-    listed_col    = _find_col("listed")
+    valuation_col = _find_col("valuation", "current val", optional=True)
+    listed_col    = _find_col("listed", optional=True)
 
-    rename = {ticker_col: "ticker", kitta_col: "shares",
-              valuation_col: "valuation", listed_col: "listed"}
+    rename = {ticker_col: "ticker", kitta_col: "shares"}
+    if valuation_col:
+        rename[valuation_col] = "valuation"
+    if listed_col:
+        rename[listed_col] = "listed"
     df = df.rename(columns=rename)
 
     # Keep ALL sector/subsector columns (needed by detect_cemf_tickers)
     sector_cols = [c for c in df.columns if "sector" in c.lower()]
-    keep = ["ticker", "shares", "valuation", "listed"] + sector_cols
+    keep = ["ticker", "shares"]
+    if valuation_col:
+        keep.append("valuation")
+    if listed_col:
+        keep.append("listed")
+    keep += sector_cols
     df = df[keep].copy()
 
-    df["ticker"]    = df["ticker"].astype(str).str.strip().str.upper()
-    df["listed"]    = df["listed"].astype(str).str.strip().str.upper()
-    df["shares"]    = df["shares"].apply(_clean_number)
-    df["valuation"] = df["valuation"].apply(_clean_number)
+    df["ticker"] = df["ticker"].astype(str).str.strip().str.upper()
+    df["shares"] = df["shares"].apply(_clean_number)
+    df = df[
+        (df["ticker"].str.len() > 0) &
+        (df["ticker"] != "NAN")
+    ].copy().reset_index(drop=True)
+
+    valuation_from_prices = valuation_col is None
+    if valuation_from_prices:
+        print("  No valuation column found — computing from latest prices in nepse_data/")
+        valuations = []
+        for t, sh in zip(df["ticker"], df["shares"]):
+            price = get_latest_price(t, DATA_DIR) or 0.0
+            val   = sh * price
+            valuations.append(val)
+            print(f"    {t}: {sh:,.0f} shares × NPR {price:,.2f} = NPR {val/1e7:.2f} Cr")
+        df["valuation"] = valuations
+    else:
+        df["valuation"] = df["valuation"].apply(_clean_number)
+
+    if listed_col:
+        df["listed"] = df["listed"].astype(str).str.strip().str.upper()
+    else:
+        df["listed"] = "YES"
 
     df = df[
         (df["listed"] == "YES") &
-        (df["valuation"] > 0) &
-        (df["ticker"].str.len() > 0) &
-        (df["ticker"] != "NAN")
+        (df["valuation"] > 0)
     ].copy().reset_index(drop=True)
 
     total_val    = df["valuation"].sum()
@@ -205,7 +241,7 @@ def load_portfolio(csv_path: Path):
 
     print(f"  {len(df)} listed positions loaded")
     print(f"  Total portfolio value: NPR {total_val:,.2f}\n")
-    return df, total_val
+    return df, total_val, valuation_from_prices
 
 # ── 3. Load Price Data & Build Returns ────────────────────────────────────────
 def load_returns(tickers: list, data_dir: Path, lookback_days: int,
@@ -397,6 +433,93 @@ def print_summary(var_results, comp_var_dollar, comp_pct, tickers, weights,
           f"NPR {sum(comp_var_dollar):>17,.0f}  {'100.00':>9}%")
     print(f"{'═'*W}\n")
 
+# ── 10b. Historical Performance Analysis ──────────────────────────────────────
+def compute_performance(port_returns: pd.Series, portfolio_val: float,
+                        parametric_var_val: float) -> dict:
+    """Hypothetical performance of the current (fixed-weight) portfolio held
+    static over the port_returns lookback window."""
+    n = len(port_returns)
+    total_return  = (1 + port_returns).prod() - 1
+    annual_return = (1 + total_return) ** (TRADING_DAYS_YEAR / n) - 1
+    annual_vol    = port_returns.std() * np.sqrt(TRADING_DAYS_YEAR)
+    sharpe        = annual_return / annual_vol if annual_vol != 0 else 0.0
+
+    cumulative    = (1 + port_returns).cumprod()
+    rolling_max   = cumulative.cummax()
+    drawdown      = (cumulative - rolling_max) / rolling_max
+    max_drawdown  = drawdown.min()
+    max_dd_date   = drawdown.idxmin()
+
+    var_threshold = -parametric_var_val / portfolio_val
+    var_breaches  = int((port_returns < var_threshold).sum())
+
+    return {
+        "total_return":        total_return,
+        "annual_return":       annual_return,
+        "annual_vol":          annual_vol,
+        "sharpe":              sharpe,
+        "max_drawdown":        max_drawdown,
+        "max_drawdown_date":   max_dd_date,
+        "worst_day_return":    port_returns.min(),
+        "worst_day_date":      port_returns.idxmin(),
+        "best_day_return":     port_returns.max(),
+        "best_day_date":       port_returns.idxmax(),
+        "positive_days":       int((port_returns > 0).sum()),
+        "negative_days":       int((port_returns < 0).sum()),
+        "zero_days":           int((port_returns == 0).sum()),
+        "positive_pct":        (port_returns > 0).mean() * 100,
+        "var_breaches":        var_breaches,
+        "start_date":          port_returns.index[0],
+        "end_date":            port_returns.index[-1],
+        "n_days":              n,
+        "cumulative":          cumulative,
+        "drawdown":            drawdown,
+    }
+
+def print_performance_report(performance: dict, portfolio_val: float):
+    W   = 66
+    sep = "─" * W
+    p   = performance
+    n   = p["n_days"]
+
+    print(f"\n{'═'*W}")
+    print("  HYPOTHETICAL PERFORMANCE ANALYSIS")
+    print("  (Static portfolio — current weights, 280-day lookback)")
+    print(f"{'═'*W}")
+    print(f"  Period          : {p['start_date'].date()} to {p['end_date'].date()} "
+          f"({n} days)")
+    print(f"  Portfolio Value : NPR {portfolio_val/1e7:.2f} Cr")
+    print(sep)
+    print("  RETURN METRICS")
+    print(sep)
+    print(f"  Annualized Return     : {p['annual_return']*100:>+7.2f}%")
+    print(f"  Annualized Volatility : {p['annual_vol']*100:>7.2f}%")
+    print(f"  Sharpe Ratio          : {p['sharpe']:>7.2f}  (0% risk-free rate)")
+    print(sep)
+    print("  RISK METRICS")
+    print(sep)
+    print(f"  Max Drawdown          : {p['max_drawdown']*100:>7.2f}%  "
+          f"(NPR {p['max_drawdown']*portfolio_val/1e7:.2f} Cr)")
+    print(f"  Max Drawdown Date     : {p['max_drawdown_date'].date()}")
+    print(f"  Worst Single Day      : {p['worst_day_return']*100:>7.2f}%  "
+          f"(NPR {p['worst_day_return']*portfolio_val/1e7:.2f} Cr)  "
+          f"[{p['worst_day_date'].date()}]")
+    print(f"  Best Single Day       : {p['best_day_return']*100:>+7.2f}%  "
+          f"(NPR {p['best_day_return']*portfolio_val/1e7:>+.2f} Cr)  "
+          f"[{p['best_day_date'].date()}]")
+    breach_pct = p["var_breaches"] / n * 100
+    print(f"  VaR Breaches (99%)    : {p['var_breaches']:>3} days out of {n} "
+          f"({breach_pct:.1f}% — expected ~1%)")
+    print(sep)
+    print("  DAY DISTRIBUTION")
+    print(sep)
+    print(f"  Positive days : {p['positive_days']:>3}  ({p['positive_pct']:>5.1f}%)")
+    neg_pct = p["negative_days"] / n * 100
+    zero_pct = p["zero_days"] / n * 100
+    print(f"  Negative days : {p['negative_days']:>3}  ({neg_pct:>5.1f}%)")
+    print(f"  Zero days     : {p['zero_days']:>3}  ({zero_pct:>5.1f}%)")
+    print(f"{'═'*W}\n")
+
 # ── 11. Plot ──────────────────────────────────────────────────────────────────
 def plot_results(hist_port_returns, mc_port_returns, var_results,
                  tickers, comp_var_dollar, comp_pct, portfolio_val, confidence, horizon,
@@ -556,6 +679,124 @@ def plot_results(hist_port_returns, mc_port_returns, var_results,
     fig.savefig(output_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print(f"\nPlot saved → {output_path}")
     return fig
+
+# ── 11b. Performance Charts ────────────────────────────────────────────────────
+def plot_performance(port_returns: pd.Series, performance: dict, portfolio_val: float,
+                     csv_stem=None):
+    sns.set_theme(style="darkgrid", palette="muted")
+    fig = plt.figure(figsize=(20, 12))
+    fig.patch.set_facecolor("#0e1117")
+    gs  = gridspec.GridSpec(2, 3, figure=fig, height_ratios=[1.3, 1])
+
+    cumulative = performance["cumulative"]
+    cum_pct    = (cumulative - 1) * 100
+
+    # Prepend a 0% starting point one business day before the first return
+    # so the line always begins at exactly 0% on the left edge.
+    start_date = port_returns.index[0] - pd.tseries.offsets.BDay(1)
+    zero_point = pd.Series([0.0], index=[start_date])
+    cum_pct_plot = pd.concat([zero_point, cum_pct])
+
+    # ── Panel 1: Cumulative return (top, full width) ───────────────────────
+    ax1 = fig.add_subplot(gs[0, :])
+    ax1.set_facecolor("#1a1d27")
+    ax1.plot(cum_pct_plot.index, cum_pct_plot.values, color="#4fc3f7", lw=1.8, zorder=4,
+              label="Cumulative Return")
+    ax1.fill_between(cum_pct_plot.index, cum_pct_plot.values, 0,
+                      where=(cum_pct_plot.values >= 0), color="#66bb6a", alpha=0.3,
+                      interpolate=True)
+    ax1.fill_between(cum_pct_plot.index, cum_pct_plot.values, 0,
+                      where=(cum_pct_plot.values < 0), color="#ef5350", alpha=0.3,
+                      interpolate=True)
+    ax1.axhline(0, color="#888888", lw=0.8)
+
+    dd_date  = performance["max_drawdown_date"]
+    peak_date = cumulative.loc[:dd_date].idxmax()
+    ax1.axvspan(peak_date, dd_date, color="#ffb74d", alpha=0.2,
+                label=f"Max Drawdown  ({performance['max_drawdown']*100:.2f}%)")
+
+    worst_date = performance["worst_day_date"]
+    ax1.scatter([worst_date], [cum_pct.loc[worst_date]], color="#ff1744",
+                s=70, zorder=5, label="Worst Single Day")
+
+    ax1.set_title("Cumulative Return — Static Portfolio (280-Day)",
+                  color="white", fontsize=13, pad=10)
+    ax1.set_ylabel("Cumulative Return (%)", color="#cccccc")
+    ax1.tick_params(colors="#aaaaaa")
+    leg1 = ax1.legend(loc="upper left", framealpha=0.2, labelcolor="white", fontsize=9)
+    leg1.get_frame().set_edgecolor("#555555")
+
+    # ── Panel 2: Rolling 20-day annualized volatility (bottom left) ────────
+    ax2 = fig.add_subplot(gs[1, 0])
+    ax2.set_facecolor("#1a1d27")
+    roll_vol = port_returns.rolling(20).std() * np.sqrt(TRADING_DAYS_YEAR) * 100
+    ax2.plot(roll_vol.index, roll_vol.values, color="#ffa726", lw=1.5)
+    avg_vol = roll_vol.mean()
+    ax2.axhline(avg_vol, color="#ffffff", lw=1, ls="--",
+                label=f"Average: {avg_vol:.1f}%")
+    ax2.set_title("Rolling 20-Day Annualized Volatility", color="white", fontsize=12)
+    ax2.set_ylabel("Annualized Vol (%)", color="#cccccc")
+    ax2.tick_params(colors="#aaaaaa")
+    ax2.tick_params(axis="x", rotation=15)
+    leg2 = ax2.legend(framealpha=0.2, labelcolor="white", fontsize=8)
+    leg2.get_frame().set_edgecolor("#555555")
+
+    # ── Panel 3a/3b: Monthly return bar + daily-return box plot ────────────
+    month_groups  = port_returns.groupby(port_returns.index.to_period("M"))
+    month_periods = sorted(month_groups.groups.keys())
+    month_labels  = [p.strftime("%b %y") for p in month_periods]
+
+    # Panel 3a: Monthly Returns bar chart (bottom middle)
+    ax3 = fig.add_subplot(gs[1, 1])
+    ax3.set_facecolor("#1a1d27")
+    monthly_rets = [((1 + month_groups.get_group(p)).prod() - 1) * 100
+                     for p in month_periods]
+    bar_colors = ["#26a69a" if v >= 0 else "#ef5350" for v in monthly_rets]
+    ax3.bar(range(len(month_periods)), monthly_rets, color=bar_colors, edgecolor="none")
+    ax3.axhline(0, color="white", lw=1, ls="--")
+    ax3.set_xticks(range(len(month_periods)))
+    ax3.set_xticklabels(month_labels)
+    ax3.set_title("Monthly Return", color="white", fontsize=12)
+    ax3.set_ylabel("Monthly Return (%)", color="#cccccc")
+    ax3.tick_params(colors="#aaaaaa", axis="x", labelsize=8, rotation=45)
+    ax3.tick_params(colors="#aaaaaa", axis="y")
+
+    # Panel 3b: Daily return distribution box plot (bottom right)
+    ax4 = fig.add_subplot(gs[1, 2])
+    ax4.set_facecolor("#1a1d27")
+    box_data = [month_groups.get_group(p).values * 100 for p in month_periods]
+    bp = ax4.boxplot(
+        box_data, whis=(0, 100), patch_artist=True,
+        positions=range(len(month_periods)), widths=0.6,
+        medianprops=dict(color="white", lw=1.5),
+        whiskerprops=dict(color="#cccccc"),
+        capprops=dict(color="#cccccc"),
+    )
+    for i, box in enumerate(bp["boxes"]):
+        median = np.median(box_data[i])
+        color  = "#26a69a" if median >= 0 else "#ef5350"
+        box.set_facecolor(color)
+        box.set_edgecolor(color)
+        box.set_alpha(0.85)
+    ax4.axhline(0, color="white", lw=1, ls="--")
+    ax4.set_xticks(range(len(month_periods)))
+    ax4.set_xticklabels(month_labels)
+    ax4.set_title("Daily Return Distribution per Month", color="white", fontsize=12)
+    ax4.set_ylabel("Daily Return (%)", color="#cccccc")
+    ax4.tick_params(colors="#aaaaaa", axis="x", labelsize=8, rotation=45)
+    ax4.tick_params(colors="#aaaaaa", axis="y")
+
+    plt.suptitle(
+        f"NEPSE Portfolio Performance Analysis  |  NPR {portfolio_val/1e7:.2f} Cr  |  "
+        f"Static Weights, 280-Day Lookback",
+        color="white", fontsize=14, fontweight="bold", y=0.98
+    )
+    plt.subplots_adjust(top=0.92, hspace=0.35, wspace=0.3, bottom=0.08)
+    _tag        = f"_{csv_stem}" if csv_stem else ""
+    output_path = _SCRIPT_DIR / f"nepse_performance_chart{_tag}_{date.today().strftime('%Y%m%d')}.png"
+    fig.savefig(output_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
+    print(f"Performance chart saved → {output_path}")
+    return fig, output_path
 
 # ── Data Pipeline ────────────────────────────────────────────────────────────
 def run_data_pipeline(csv_path: Path):
@@ -1147,17 +1388,278 @@ def build_terminal_report(
     print(f"Terminal report saved → {output_path}")
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
-def main():
+# ── Performance Report PDF ─────────────────────────────────────────────────────
+def build_performance_report(
+    report_date_str, csv_name, portfolio_val, tickers,
+    performance, port_returns, chart_path, output_path,
+):
+    """Standalone 2-page PDF: hypothetical static-portfolio performance summary
+    (page 1) + charts (page 2)."""
+    try:
+        from reportlab.platypus import (
+            SimpleDocTemplate, Paragraph, Table, TableStyle,
+            Spacer, HRFlowable, PageBreak, Image,
+        )
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.lib import colors
+        from reportlab.lib.units import cm
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.enums import TA_LEFT
+        from reportlab.pdfgen import canvas as rl_canvas
+    except ImportError:
+        print("  reportlab not available — performance report skipped.")
+        return
+
+    TEAL   = colors.HexColor("#1F9E7A")
+    LT     = colors.HexColor("#D6EDE7")
+    ORANGE = colors.HexColor("#E87722")
+    YELLOW = colors.HexColor("#FFF8DC")
+    YBORD  = colors.HexColor("#E8D28A")
+    DARK   = colors.HexColor("#1A1A1A")
+    MID    = colors.HexColor("#555555")
+    RULE   = colors.HexColor("#CCCCCC")
+    ALT    = colors.HexColor("#F7F7F7")
+    RED    = colors.HexColor("#C0392B")
+    GREEN  = colors.HexColor("#1F9E7A")
+    W, H   = A4
+
+    dt       = datetime.strptime(report_date_str, "%Y%m%d")
+    date_str = dt.strftime("%d %B %Y")
+
+    def PS(name, font="Helvetica", size=9, color=DARK, bold=False,
+           sba=4, sbb=0, lead=None, align=TA_LEFT):
+        return ParagraphStyle(
+            name,
+            fontName="Helvetica-Bold" if bold else font,
+            fontSize=size, textColor=color,
+            spaceAfter=sba, spaceBefore=sbb,
+            leading=lead or max(size + 3, 12),
+            alignment=align,
+        )
+
+    sCT   = PS("CT",  bold=True,  size=20, color=TEAL,  sba=3)
+    sCS   = PS("CS",  size=13, color=MID,  sba=8)
+    sH1   = PS("H1",  bold=True,  size=12, color=TEAL,  sba=2, sbb=10)
+    sMeta = PS("MT",  size=9,  color=DARK, sba=4)
+    sWarnBody = PS("WB", size=8.5, color=DARK, sba=2, lead=13)
+
+    def F(v):
+        a = abs(v)
+        if a >= 1e7: return f"NPR {v/1e7:.2f} Cr"
+        if a >= 1e5: return f"NPR {v/1e5:.1f} L"
+        return f"NPR {v:,.0f}"
+
+    def _T(data, widths, hi_rows=(), right_cols=()):
+        n = len(data)
+        cmds = [
+            ("BACKGROUND",    (0,0),  (-1,0),  TEAL),
+            ("TEXTCOLOR",     (0,0),  (-1,0),  colors.white),
+            ("FONTNAME",      (0,0),  (-1,0),  "Helvetica-Bold"),
+            ("FONTSIZE",      (0,0),  (-1,-1), 8.5),
+            ("FONTNAME",      (0,1),  (-1,-1), "Helvetica"),
+            ("GRID",          (0,0),  (-1,-1), 0.4, RULE),
+            ("LEFTPADDING",   (0,0),  (-1,-1), 6),
+            ("RIGHTPADDING",  (0,0),  (-1,-1), 6),
+            ("TOPPADDING",    (0,0),  (-1,-1), 3),
+            ("BOTTOMPADDING", (0,0),  (-1,-1), 3),
+            ("VALIGN",        (0,0),  (-1,-1), "MIDDLE"),
+        ]
+        for c in right_cols:
+            cmds.append(("ALIGN", (c, 0), (c, -1), "RIGHT"))
+        for i in range(1, n):
+            if i % 2 == 0:
+                cmds.append(("BACKGROUND", (0,i), (-1,i), ALT))
+        for r in hi_rows:
+            if 1 <= r < n:
+                cmds.append(("BACKGROUND", (0,r), (-1,r), LT))
+        t = Table(data, colWidths=widths, repeatRows=1)
+        t.setStyle(TableStyle(cmds))
+        return t
+
+    class _FC(rl_canvas.Canvas):
+        def __init__(self, *a, **kw):
+            rl_canvas.Canvas.__init__(self, *a, **kw)
+            self._sp = []
+        def showPage(self):
+            self._sp.append(dict(self.__dict__))
+            self._startPage()
+        def save(self):
+            tot = len(self._sp)
+            for st in self._sp:
+                self.__dict__.update(st)
+                self.saveState()
+                self.setStrokeColor(RULE); self.setLineWidth(0.5)
+                self.line(2*cm, 1.6*cm, W - 2*cm, 1.6*cm)
+                self.setFont("Helvetica", 7); self.setFillColor(MID)
+                self.drawString(2*cm, 1.2*cm,
+                    f"NEPSE Portfolio Performance Report — {date_str}")
+                self.drawRightString(W - 2*cm, 1.2*cm,
+                    f"Page {self._pageNumber} of {tot}")
+                self.restoreState()
+                rl_canvas.Canvas.showPage(self)
+            rl_canvas.Canvas.save(self)
+
+    doc   = SimpleDocTemplate(
+        str(output_path), pagesize=A4,
+        leftMargin=2*cm, rightMargin=2*cm,
+        topMargin=2*cm,  bottomMargin=2.5*cm,
+    )
+    story = []
+    sp  = lambda h=0.2: Spacer(1, h * cm)
+    thr = lambda: HRFlowable(width="100%", thickness=1.2, color=TEAL, spaceAfter=4)
+
+    def sec(title):
+        story.append(Paragraph(title, sH1))
+        story.append(thr())
+        story.append(sp(0.1))
+
+    p = performance
+    n = p["n_days"]
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # PAGE 1 — Performance Summary
+    # ══════════════════════════════════════════════════════════════════════════
+    story += [
+        Paragraph("HYPOTHETICAL PERFORMANCE ANALYSIS", sCT),
+        Paragraph("Static Portfolio — Current Weights Applied to 280-Day History", sCS),
+        sp(0.3),
+    ]
+    for line in [
+        f"<b>Date:</b>  {date_str}",
+        f"<b>Portfolio:</b>  {csv_name}",
+        f"<b>Portfolio Value:</b>  {F(portfolio_val)}",
+    ]:
+        story.append(Paragraph(line, sMeta))
+    story += [sp(0.2)]
+
+    # — Disclaimer box —
+    disclaimer = (
+        "<b>IMPORTANT:</b>  This analysis assumes the current portfolio "
+        "composition was held unchanged for the entire 280-day period. Actual "
+        "fund performance will differ because positions are actively managed. "
+        "This is a hypothetical analysis for risk measurement purposes only."
+    )
+    dbox = Table([[Paragraph(disclaimer, sWarnBody)]], colWidths=[17*cm])
+    dbox.setStyle(TableStyle([
+        ("BACKGROUND",   (0,0), (-1,-1), YELLOW),
+        ("BOX",          (0,0), (-1,-1), 0.8, YBORD),
+        ("LEFTPADDING",  (0,0), (-1,-1), 10),
+        ("RIGHTPADDING", (0,0), (-1,-1), 10),
+        ("TOPPADDING",   (0,0), (-1,-1), 8),
+        ("BOTTOMPADDING",(0,0), (-1,-1), 8),
+    ]))
+    story += [dbox, sp(0.3)]
+
+    # — Section: Portfolio Summary —
+    sec("1.  Portfolio Summary")
+    story.append(_T(
+        [
+            ["Parameter", "Value"],
+            ["Period",          f"{p['start_date'].date()}  →  {p['end_date'].date()}"],
+            ["Portfolio value", F(portfolio_val)],
+            ["Positions",       f"{len(tickers)} stocks"],
+            ["Lookback window", f"{n} trading days"],
+        ],
+        [7*cm, 10*cm],
+    ))
+    story.append(sp(0.3))
+
+    # — Section: Return Metrics —
+    sec("2.  Return Metrics")
+    ar_col   = GREEN if p["annual_return"] >= 0 else RED
+    ret_rows = [
+        ["Metric", "Value"],
+        ["Annualized Return",     f"{p['annual_return']*100:+.2f}%"],
+        ["Annualized Volatility", f"{p['annual_vol']*100:.2f}%"],
+        ["Sharpe Ratio",          f"{p['sharpe']:.2f}  (0% risk-free rate)"],
+    ]
+    ret_tbl = _T(ret_rows, [7*cm, 10*cm])
+    ret_tbl.setStyle(TableStyle([
+        ("TEXTCOLOR", (1,1), (1,1), ar_col),
+    ]))
+    story += [ret_tbl, sp(0.3)]
+
+    # — Section: Risk Metrics —
+    sec("3.  Risk Metrics")
+    breach_pct = p["var_breaches"] / n * 100
+    risk_rows = [
+        ["Metric", "Value"],
+        ["Max Drawdown",       f"{p['max_drawdown']*100:.2f}%   ({F(p['max_drawdown']*portfolio_val)})"],
+        ["Max Drawdown Date",  f"{p['max_drawdown_date'].date()}"],
+        ["Worst Single Day",   f"{p['worst_day_return']*100:.2f}%   ({F(p['worst_day_return']*portfolio_val)})   [{p['worst_day_date'].date()}]"],
+        ["Best Single Day",    f"{p['best_day_return']*100:+.2f}%   ({F(p['best_day_return']*portfolio_val)})   [{p['best_day_date'].date()}]"],
+        ["VaR Breaches (99%)", f"{p['var_breaches']} days out of {n}  ({breach_pct:.1f}% — expected ~1%)"],
+    ]
+    risk_tbl = _T(risk_rows, [7*cm, 10*cm])
+    risk_tbl.setStyle(TableStyle([
+        ("TEXTCOLOR", (1,1), (1,1), RED),
+        ("TEXTCOLOR", (1,3), (1,3), RED),
+        ("TEXTCOLOR", (1,4), (1,4), GREEN),
+    ]))
+    story += [risk_tbl, sp(0.3)]
+
+    # — Section: Day Distribution —
+    sec("4.  Day Distribution")
+    story.append(_T(
+        [
+            ["Category", "Days", "% of Total"],
+            ["Positive days", str(p["positive_days"]), f"{p['positive_pct']:.1f}%"],
+            ["Negative days", str(p["negative_days"]), f"{p['negative_days']/n*100:.1f}%"],
+            ["Zero days",     str(p["zero_days"]),     f"{p['zero_days']/n*100:.1f}%"],
+        ],
+        [7*cm, 5*cm, 5*cm], right_cols=(1, 2),
+    ))
+    story.append(sp(0.3))
+
+    # — Section: Top 5 Worst / Best Days —
+    sorted_rets = port_returns.sort_values()
+    cumulative  = p["cumulative"]
+
+    def _day_rows(dates_rets):
+        rows = [["Date", "Daily Return", "NPR Loss/Gain", "Cumulative Return"]]
+        for dt_, ret in dates_rets.items():
+            rows.append([
+                str(dt_.date()),
+                f"{ret*100:+.2f}%",
+                F(ret * portfolio_val),
+                f"{(cumulative.loc[dt_]-1)*100:+.2f}%",
+            ])
+        return rows
+
+    sec("5.  Top 5 Worst Days")
+    story.append(_T(_day_rows(sorted_rets.head(5)),
+                    [4*cm, 4*cm, 5*cm, 4*cm], right_cols=(1, 2, 3)))
+    story.append(sp(0.3))
+
+    sec("6.  Top 5 Best Days")
+    story.append(_T(_day_rows(sorted_rets.tail(5).sort_values(ascending=False)),
+                    [4*cm, 4*cm, 5*cm, 4*cm], right_cols=(1, 2, 3)))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # PAGE 2 — Charts
+    # ══════════════════════════════════════════════════════════════════════════
+    story.append(PageBreak())
+    sec("7.  Performance Charts")
+    img_w = 17 * cm
+    img_h = img_w * (12 / 20)   # matches the 20x12 figure aspect ratio
+    story.append(Image(str(chart_path), width=img_w, height=img_h))
+
+    doc.build(story, canvasmaker=_FC)
+    print(f"Performance report saved → {output_path}")
+
+
+# ── Single-Portfolio Pipeline ──────────────────────────────────────────────────
+def run_var_analysis(csv_path: Path, confidence: float = CONFIDENCE,
+                     horizon: int = HORIZON_DAYS) -> dict:
+    """Run the full VaR / GARCH / performance pipeline for one portfolio CSV.
+    Returns a dict of the generated report file paths."""
     logger     = TeeLogger()
     sys.stdout = logger
-
-    csv_path = find_portfolio_csv(_SCRIPT_DIR)
 
     run_data_pipeline(csv_path)
 
     print("Loading portfolio …")
-    portfolio_df, total_val = load_portfolio(csv_path)
+    portfolio_df, total_val, valuation_from_prices = load_portfolio(csv_path)
     initial_total_val = total_val
 
     print("Detecting CEMF tickers …")
@@ -1199,6 +1701,9 @@ def main():
         print(f"  Adjusted value    : NPR {total_val:>14,.2f}")
     print(f"  Tickers in model  : {len(tickers)}")
     print(f"  Lookback window   : {returns.index[0].date()}  →  {returns.index[-1].date()}")
+    if valuation_from_prices:
+        print("  Valuation source  : Computed from latest market prices "
+              "(no valuation column in CSV)")
     if cemf_in_model:
         print(f"  CEMF (MF proxy)   : {', '.join(sorted(cemf_in_model))}")
     if not_on_sharesansar:
@@ -1210,19 +1715,19 @@ def main():
     print("Applying Ledoit-Wolf covariance shrinkage …")
     cov_shrunk, lw_shrinkage = shrink_covariance(returns)
 
-    print(f"Running VaR  (horizon={HORIZON_DAYS}d, confidence={CONFIDENCE*100:.0f}%) …\n")
+    print(f"Running VaR  (horizon={horizon}d, confidence={confidence*100:.0f}%) …\n")
 
     param_var, port_mu, port_vol = parametric_var(
-        returns, weights, cov_shrunk, total_val, CONFIDENCE, HORIZON_DAYS)
+        returns, weights, cov_shrunk, total_val, confidence, horizon)
 
     hist_var, hist_port_returns = historical_var(
-        returns, weights, total_val, CONFIDENCE, HORIZON_DAYS)
+        returns, weights, total_val, confidence, horizon)
 
     mc_var, es_val, mc_port_returns = monte_carlo_var(
-        returns, weights, cov_shrunk, total_val, CONFIDENCE, MC_SIMS, HORIZON_DAYS)
+        returns, weights, cov_shrunk, total_val, confidence, MC_SIMS, horizon)
 
     comp_var_dollar, comp_pct = component_var(
-        weights, cov_shrunk, total_val, CONFIDENCE)
+        weights, cov_shrunk, total_val, confidence)
 
     var_results = {
         "parametric":         param_var,
@@ -1232,10 +1737,14 @@ def main():
     }
 
     print_summary(var_results, comp_var_dollar, comp_pct, tickers, weights,
-                  port_mu, port_vol, total_val, CONFIDENCE, HORIZON_DAYS)
+                  port_mu, port_vol, total_val, confidence, horizon)
+
+    port_returns = pd.Series(returns.values @ weights, index=returns.index)
+    performance  = compute_performance(port_returns, total_val, var_results["parametric"])
+    print_performance_report(performance, total_val)
 
     daily_fig = plot_results(hist_port_returns, mc_port_returns, var_results,
-                              tickers, comp_var_dollar, comp_pct, total_val, CONFIDENCE, HORIZON_DAYS,
+                              tickers, comp_var_dollar, comp_pct, total_val, confidence, horizon,
                               csv_stem=csv_path.stem)
 
     print("\n" + "═"*66)
@@ -1251,6 +1760,8 @@ def main():
         daily_hist_var=hist_var,
         daily_mc_var=mc_var,
         daily_es_var=es_val,
+        max_drawdown=performance["max_drawdown"] * total_val,
+        max_drawdown_pct=performance["max_drawdown"] * 100,
     )
 
     today    = date.today().strftime("%Y%m%d")
@@ -1286,6 +1797,115 @@ def main():
         garch_data         = garch_data,
         output_path        = term_pdf,
     )
+
+    # Build performance report PDF
+    perf_fig, chart_path = plot_performance(port_returns, performance, total_val,
+                                             csv_stem=stem)
+    plt.close(perf_fig)
+    perf_pdf = _SCRIPT_DIR / f"nepse_performance_report_{stem}_{today}.pdf"
+    build_performance_report(
+        report_date_str = today,
+        csv_name        = csv_path.name,
+        portfolio_val   = total_val,
+        tickers         = tickers,
+        performance     = performance,
+        port_returns    = port_returns,
+        chart_path      = chart_path,
+        output_path     = perf_pdf,
+    )
+
+    daily_png_path = _SCRIPT_DIR / f"nepse_portfolio_var_{stem}_{today}.png"
+    garch_png_path = _SCRIPT_DIR / f"nepse_var_garch_{stem}_{today}.png"
+    one_year       = garch_data.get("one_year") or {}
+
+    return {
+        "pdf_path":             pdf_path,
+        "terminal_pdf_path":    term_pdf,
+        "performance_pdf_path": perf_pdf,
+        "daily_png_path":       daily_png_path,
+        "garch_png_path":       garch_png_path,
+        "performance_png_path": chart_path,
+        "one_year_pdf_path":    one_year.get("pdf_path"),
+        "one_year_png_path":    one_year.get("png_path"),
+    }
+
+
+# ── Batch Mode ──────────────────────────────────────────────────────────────────
+def run_batch_mode(csv_files):
+    """Run the full pipeline for every portfolio CSV in books/, collecting all
+    generated reports into a single dated output folder."""
+    today   = date.today().strftime("%Y-%m-%d")
+    out_dir = _SCRIPT_DIR / f"reports_{today}"
+    out_dir.mkdir(exist_ok=True)
+
+    n = len(csv_files)
+    print(f"\n{'═'*50}")
+    print(f"  BATCH MODE — Processing {n} portfolio(s)")
+    print(f"  Output folder: reports_{today}/")
+    print(f"{'═'*50}\n")
+
+    orig_stdout = sys.stdout
+    succeeded, failed = [], []
+    for i, csv_file in enumerate(csv_files, 1):
+        print(f"[{i}/{n}]  Processing: {csv_file.name} …")
+        try:
+            paths = run_var_analysis(csv_path=csv_file, confidence=0.99, horizon=1)
+
+            pdf_path             = paths["pdf_path"]
+            terminal_pdf_path    = paths["terminal_pdf_path"]
+            performance_pdf_path = paths["performance_pdf_path"]
+            daily_png_path       = paths["daily_png_path"]
+            garch_png_path       = paths["garch_png_path"]
+            performance_png_path = paths["performance_png_path"]
+            one_year_pdf_path    = paths.get("one_year_pdf_path")
+            one_year_png_path    = paths.get("one_year_png_path")
+
+            to_move = [pdf_path, terminal_pdf_path, performance_pdf_path,
+                       daily_png_path, garch_png_path, performance_png_path]
+            if one_year_pdf_path:
+                to_move.append(one_year_pdf_path)
+            if one_year_png_path:
+                to_move.append(one_year_png_path)
+
+            for f in to_move:
+                dest = out_dir / f.name
+                if dest.exists():
+                    dest.unlink()
+                shutil.move(str(f), str(out_dir))
+
+            print(f"✓  {csv_file.name} — done")
+            print(f"     → {pdf_path.name}")
+            print(f"     → {terminal_pdf_path.name}")
+            print(f"     → {performance_pdf_path.name}")
+            if one_year_pdf_path:
+                print(f"     → {one_year_pdf_path.name}")
+            succeeded.append(csv_file.name)
+        except Exception as e:
+            print(f"✗  {csv_file.name} — FAILED: {e}")
+            failed.append(csv_file.name)
+        finally:
+            sys.stdout = orig_stdout
+
+    print(f"\n{'═'*50}")
+    print("  BATCH COMPLETE")
+    print(f"  Processed : {len(succeeded)} / {n} portfolios successfully")
+    fail_note = f"  ({', '.join(failed)})" if failed else ""
+    print(f"  Failed    : {len(failed)} portfolio(s){fail_note}")
+    print(f"  Output    : reports_{today}/")
+    print(f"{'═'*50}\n")
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+def main():
+    books_dir = _SCRIPT_DIR / "books"
+    if books_dir.exists():
+        csv_files = sorted(books_dir.glob("*.csv"))
+        if csv_files:
+            run_batch_mode(csv_files)
+            return  # skip single-file mode
+
+    csv_path = find_portfolio_csv(_SCRIPT_DIR)
+    run_var_analysis(csv_path)
 
 if __name__ == "__main__":
     main()

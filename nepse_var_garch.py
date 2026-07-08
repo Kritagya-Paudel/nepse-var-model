@@ -34,7 +34,8 @@ import seaborn as sns
 
 # ── Config ────────────────────────────────────────────────────────────────────
 CONFIDENCE        = 0.99
-LOOKBACK_DAYS     = 280
+LOOKBACK_SHORT    = 280    # daily & 21-day GARCH lookback
+LOOKBACK_LONG     = 720    # 1-year VaR only — restricted matrix, disclosed in the PDF
 N_SIMS            = 100_000
 HORIZON           = 21
 HORIZON_1Y        = 240
@@ -288,10 +289,10 @@ def load_returns(portfolio_df: pd.DataFrame, total_val: float, data_dir=None):
         try:
             _df = pd.read_csv(fpath, parse_dates=["Date"], index_col="Date")
             s   = _df["Close"].sort_index()
-            if len(s) >= LOOKBACK_DAYS:
+            if len(s) >= LOOKBACK_SHORT:
                 price_map[t] = s
             else:
-                print(f"  WARNING: {t} has only {len(s)} rows (need {LOOKBACK_DAYS}) — skipping (thin data).")
+                print(f"  WARNING: {t} has only {len(s)} rows (need {LOOKBACK_SHORT}) — skipping (thin data).")
         except Exception:
             not_on_sharesansar.append(t)
             print(f"\033[91m  NOT ON SHARESANSAR: {t} — skipping. "
@@ -303,14 +304,14 @@ def load_returns(portfolio_df: pd.DataFrame, total_val: float, data_dir=None):
             "Ensure nepse_data/TICKER.csv files exist with Date and Close columns."
         )
 
-    # All stocks in price_map passed the >= LOOKBACK_DAYS threshold.
+    # All stocks in price_map passed the >= LOOKBACK_SHORT threshold.
     # This safety net only triggers in the extreme edge case where the threshold
     # was met but the aligned price matrix is still shorter than requested.
     min_rows           = min(len(s) for s in price_map.values())
-    effective_lookback = min(LOOKBACK_DAYS, min_rows)
-    if effective_lookback < LOOKBACK_DAYS:
+    effective_lookback = min(LOOKBACK_SHORT, min_rows)
+    if effective_lookback < LOOKBACK_SHORT:
         print(f"  WARNING: Lookback reduced to {effective_lookback} days "
-              f"(all remaining stocks have fewer than {LOOKBACK_DAYS} rows).\n")
+              f"(all remaining stocks have fewer than {LOOKBACK_SHORT} rows).\n")
 
     price_df = pd.concat(price_map, axis=1).sort_index().ffill()
     min_cols = int(len(price_map) * 0.80)
@@ -344,6 +345,93 @@ def load_returns(portfolio_df: pd.DataFrame, total_val: float, data_dir=None):
 
     print(f"  returns.shape = {ret_df.shape}")
     return ret_df, weights, ordered, adj_val, not_on_sharesansar, cemf_in_port
+
+# ── 4b. Load returns — restricted long-history matrix, 1-year VaR only ───────
+def load_returns_long(portfolio_df: pd.DataFrame, total_val: float, data_dir=None):
+    """
+    Same as load_returns() but keeps only tickers with >= LOOKBACK_LONG rows of
+    price history, tailed to the last LOOKBACK_LONG trading days. Used
+    exclusively by the 1-year (240-day) VaR analysis, which needs a real ~3-year
+    sample to fit variance-targeted GARCH and build historical 240-day windows —
+    the daily/21-day model keeps using load_returns() (LOOKBACK_SHORT) unchanged.
+
+    Tickers that fail the threshold (thin data or missing from nepse_data/) are
+    silently dropped here — they were already reported once by load_returns()
+    for the short-horizon matrix — but tracked and returned so the 1-year report
+    can disclose exactly what fraction of portfolio value is not covered.
+
+    Returns (returns_df, weights_array, tickers_list, portfolio_value_long,
+             excluded_value_long, excluded_tickers_long) where
+    excluded_tickers_long is a list of (ticker, rows_or_None) tuples —
+    rows_or_None is None when the ticker has no price file at all.
+    """
+    _data_dir   = Path(data_dir) if data_dir is not None else DATA_DIR
+    _mf_index   = _data_dir / "NEPSE_MF_INDEX.csv"
+    tickers_all = portfolio_df["ticker"].tolist()
+
+    cemf_tickers_set = detect_cemf_tickers(portfolio_df)
+    cemf_in_port      = [t for t in tickers_all if t in cemf_tickers_set]
+    regular           = [t for t in tickers_all if t not in cemf_tickers_set]
+
+    mf_series = None
+    if _mf_index.exists():
+        try:
+            _mf = pd.read_csv(_mf_index, parse_dates=["Date"], index_col="Date")
+            mf_series = _mf["Close"].sort_index()
+        except Exception:
+            pass
+
+    price_map = {}
+    excluded_tickers_long = []
+    for t in regular:
+        fpath = _data_dir / f"{t}.csv"
+        if not fpath.exists():
+            excluded_tickers_long.append((t, None))
+            continue
+        try:
+            _df = pd.read_csv(fpath, parse_dates=["Date"], index_col="Date")
+            s   = _df["Close"].sort_index()
+            if len(s) >= LOOKBACK_LONG:
+                price_map[t] = s
+            else:
+                excluded_tickers_long.append((t, len(s)))
+        except Exception:
+            excluded_tickers_long.append((t, None))
+
+    if not price_map:
+        return (pd.DataFrame(), np.array([]), [], 0.0, total_val,
+                excluded_tickers_long + [(t, None) for t in cemf_in_port])
+
+    min_rows           = min(len(s) for s in price_map.values())
+    effective_lookback = min(LOOKBACK_LONG, min_rows)
+
+    price_df = pd.concat(price_map, axis=1).sort_index().ffill()
+    min_cols = int(len(price_map) * 0.80)
+    price_df = price_df.dropna(thresh=min_cols)
+    ret_df   = price_df.pct_change().iloc[1:].fillna(0).tail(effective_lookback)
+
+    if cemf_in_port:
+        if mf_series is not None:
+            mf_ret = mf_series.pct_change().reindex(ret_df.index).ffill().fillna(0)
+            for cemf in cemf_in_port:
+                noise = np.random.normal(0, 1e-5, len(ret_df))
+                ret_df[cemf] = mf_ret.values + noise
+        else:
+            excluded_tickers_long.extend((t, None) for t in cemf_in_port)
+
+    available = list(ret_df.columns)
+    ordered   = [t for t in tickers_all if t in available]
+    ret_df    = ret_df[ordered]
+
+    port_sub            = portfolio_df[portfolio_df["ticker"].isin(ordered)].copy()
+    portfolio_value_long = port_sub["valuation"].sum()
+    port_sub["weight"]   = port_sub["valuation"] / portfolio_value_long
+    weights_long         = port_sub.set_index("ticker")["weight"].reindex(ordered).values
+
+    excluded_value_long = total_val - portfolio_value_long
+
+    return (ret_df, weights_long, ordered, portfolio_value_long,
+            excluded_value_long, excluded_tickers_long)
 
 # ── 5. Fit GARCH(1,1)-t ───────────────────────────────────────────────────────
 def fit_garch(port_returns: np.ndarray):
@@ -409,18 +497,22 @@ def fit_garch_long_horizon(port_returns: np.ndarray):
 # ── 6. GARCH simulation — generalized horizon ────────────────────────────────
 def simulate_garch_horizon(result, portfolio_value: float, horizon: int,
                            alpha_override=None, beta_override=None,
-                           omega_override=None) -> np.ndarray:
+                           omega_override=None, mu_override=None) -> np.ndarray:
     """
     Simulate N_SIMS independent `horizon`-day paths using fitted GARCH(1,1)-t
     parameters (reuses the already-fitted `result` — no refitting).
     alpha_override / beta_override / omega_override let the caller substitute
     variance-targeted parameters (used for the 240-day horizon) without
-    touching mu, nu, or the starting conditional volatility, which still
+    touching nu or the starting conditional volatility, which still
     come from `result`.
+    mu_override replaces the fitted constant mean (pass 0.0 for a zero-drift
+    long-horizon simulation — the Student-t MLE mean tracks the median of
+    skewed returns, not the mean, and compounding that bias over 240 days
+    distorts the loss quantiles; over 21 days the effect is negligible).
     All arithmetic is in decimal return units.
     Returns array of portfolio PnL in NPR (shape: N_SIMS,).
     """
-    mu    = result.params["mu"]
+    mu    = mu_override if mu_override is not None else result.params["mu"]
     omega = omega_override if omega_override is not None else result.params["omega"]
     alpha = alpha_override if alpha_override is not None else result.params["alpha[1]"]
     beta  = beta_override  if beta_override  is not None else result.params["beta[1]"]
@@ -1092,34 +1184,67 @@ def run_garch_model(daily_parametric_var=None, portfolio_csv=None,
     )
 
     print("\nRunning 1-year VaR analysis (240-day)...")
-    print("Refitting GARCH with variance targeting for long-horizon simulation …")
-    result_vt, alpha_vt, beta_vt, omega_vt, nu_vt, mu_vt, was_capped = \
-        fit_garch_long_horizon(port_returns)
+    print(f"Loading restricted long-history matrix (>= {LOOKBACK_LONG} rows per ticker) …")
+    (ret_df_long, weights_long, tickers_long, portfolio_value_long,
+     excluded_value_long, excluded_tickers_long) = load_returns_long(
+        portfolio_df, initial_total_val, data_dir=_data_dir
+    )
+    coverage_pct = (portfolio_value_long / initial_total_val * 100) if initial_total_val else 0
+    print(f"  Coverage: {len(tickers_long)} tickers, {coverage_pct:.1f}% of portfolio value "
+          f"({_npr(portfolio_value_long)})")
+    if excluded_tickers_long:
+        excl_names = ", ".join(t for t, _ in excluded_tickers_long)
+        print(f"  Excluded (insufficient {LOOKBACK_LONG}-day history): "
+              f"{len(excluded_tickers_long)} ticker(s) — {excl_names}")
+        print(f"  Excluded value: {_npr(excluded_value_long)} "
+              f"({100 - coverage_pct:.1f}% of portfolio)")
 
-    pnl_1y = simulate_garch_horizon(
-        result_vt, portfolio_value, horizon=HORIZON_1Y,
-        alpha_override=alpha_vt, beta_override=beta_vt, omega_override=omega_vt,
-    )
-    # Floor PnL at -100% of portfolio value: compounding 240 fat-tailed (Student-t)
-    # daily shocks can otherwise push cum_returns negative, which then flips sign on
-    # subsequent multiplications and produces economically impossible losses well
-    # beyond total wipeout — this would dominate and corrupt the ES/CVaR tail average.
-    pnl_1y      = np.maximum(pnl_1y, -portfolio_value)
-    hist_var_1y = compute_hist_var_1y(port_returns, portfolio_value)
-    one_year = generate_1year_report(
-        result, pnl_1y, hist_var_1y, port_returns,
-        portfolio_value, tickers, weights,
-        daily_var=daily_var_input,
-        garch_var_21d=garch_var,
-        max_drawdown=max_drawdown,
-        max_drawdown_pct=max_drawdown_pct,
-        today=today,
-        portfolio_name=_csv_stem,
-        vt_params={
-            "alpha": alpha_vt, "beta": beta_vt, "omega": omega_vt,
-            "nu": nu_vt, "mu": mu_vt, "was_capped": was_capped,
-        },
-    )
+    if not tickers_long or portfolio_value_long <= 0:
+        print("  1-year VaR analysis SKIPPED — no tickers meet the "
+              f"{LOOKBACK_LONG}-day history threshold.")
+        one_year = None
+    else:
+        port_returns_long = ret_df_long.values @ weights_long
+
+        print("Refitting GARCH with variance targeting for long-horizon simulation …")
+        result_vt, alpha_vt, beta_vt, omega_vt, nu_vt, mu_vt, was_capped = \
+            fit_garch_long_horizon(port_returns_long)
+
+        drift_240 = mu_vt / 100 * HORIZON_1Y
+        print(f"  Drift: fitted mu = {mu_vt:+.4f}%/day would compound to "
+              f"{drift_240*100:+.1f}% over {HORIZON_1Y} days.")
+        print("  Student-t MLE drift tracks the median of skewed returns, not the")
+        print("  mean — unreliable at long horizons. 240-day simulation uses zero drift.")
+
+        pnl_1y = simulate_garch_horizon(
+            result_vt, portfolio_value_long, horizon=HORIZON_1Y,
+            alpha_override=alpha_vt, beta_override=beta_vt, omega_override=omega_vt,
+            mu_override=0.0,
+        )
+        # Floor PnL at -100% of portfolio value: compounding 240 fat-tailed (Student-t)
+        # daily shocks can otherwise push cum_returns negative, which then flips sign on
+        # subsequent multiplications and produces economically impossible losses well
+        # beyond total wipeout — this would dominate and corrupt the ES/CVaR tail average.
+        pnl_1y      = np.maximum(pnl_1y, -portfolio_value_long)
+        hist_var_1y = compute_hist_var_1y(port_returns_long, portfolio_value_long)
+        one_year = generate_1year_report(
+            result_vt, pnl_1y, hist_var_1y, port_returns_long,
+            portfolio_value_long, tickers_long, weights_long,
+            daily_var=daily_var_input,
+            garch_var_21d=garch_var,
+            max_drawdown=max_drawdown,
+            max_drawdown_pct=max_drawdown_pct,
+            today=today,
+            portfolio_value_total=initial_total_val,
+            excluded_value_long=excluded_value_long,
+            excluded_tickers_long=excluded_tickers_long,
+            coverage_pct=coverage_pct,
+            portfolio_name=_csv_stem,
+            vt_params={
+                "alpha": alpha_vt, "beta": beta_vt, "omega": omega_vt,
+                "nu": nu_vt, "mu": mu_vt, "mu_sim": 0.0, "was_capped": was_capped,
+            },
+        )
 
     garch_data = {
         "params": {
@@ -1202,7 +1327,7 @@ def build_summary_page(
     T(LX, 0.97, "NEPSE PORTFOLIO RISK REPORT", WHITE, 17, SANS, True)
     T(LX, 0.93,
       f"Date: {report_date}   |   Confidence: 99%   |   "
-      f"Lookback: {LOOKBACK_DAYS} trading days   |   "
+      f"Lookback: {LOOKBACK_SHORT} trading days   |   "
       "Data: ShareSansar   |   Model: GARCH(1,1)-t + Parametric",
       GREY, 9, MONO)
     fig.add_artist(plt.Line2D([0.04, 0.96], [0.905, 0.905],
@@ -1456,6 +1581,8 @@ def _build_1year_pdf(
     daily_var, garch_var_21d, max_drawdown, max_drawdown_pct,
     chart_path, output_path,
     vt_params=None, reliability=None,
+    portfolio_value_total=None, excluded_value_long=None,
+    excluded_tickers_long=None, coverage_pct=None,
 ):
     """Standalone 2-page PDF: 1-year VaR summary + parameter/results tables
     (page 1), chart (page 2). Mirrors the professional style used elsewhere
@@ -1619,6 +1746,18 @@ def _build_1year_pdf(
         f"<b>Portfolio Value:</b>  {F(portfolio_value)}",
     ]:
         story.append(Paragraph(line, sMeta))
+    if coverage_pct is not None:
+        cov_line = f"<b>Portfolio coverage (720-day):</b>  {coverage_pct:.1f}%  ({F(portfolio_value)})"
+        story.append(Paragraph(cov_line, sMeta))
+        if excluded_tickers_long:
+            excl_pct   = 100 - coverage_pct
+            excl_names = ", ".join(t for t, _ in excluded_tickers_long)
+            excl_line = (
+                f"<b>Excluded (insufficient 3yr history):</b>  "
+                f"{len(excluded_tickers_long)} ticker(s)  "
+                f"({F(excluded_value_long)}, {excl_pct:.1f}%)  —  {excl_names}"
+            )
+            story.append(Paragraph(excl_line, sMeta))
     story.append(sp(0.2))
 
     disclaimer = (
@@ -1636,6 +1775,22 @@ def _build_1year_pdf(
         "constrain parameters, and flags the Historical 240-day estimate as "
         "the more reliable reference. The original and adjusted parameters are "
         "both shown in the parameters table."
+        "<br/><br/>"
+        "<b>DRIFT NOTE:</b>  The 240-day simulation assumes zero drift. The "
+        "fitted GARCH constant mean (Student-t MLE) tracks the median of the "
+        "skewed daily return distribution rather than its mean, and compounding "
+        "that bias over 240 days materially distorts the loss quantiles. The "
+        "21-day analysis, where the drift effect is negligible, is unaffected."
+        + ((
+            "<br/><br/>"
+            "<b>COVERAGE NOTE:</b>  This 1-year analysis requires a full ~3-year "
+            "price history per ticker and runs on a RESTRICTED portfolio matrix — "
+            "tickers without enough history are excluded (see above), and the "
+            "VaR/ES figures below are percentages of the COVERED value only, not "
+            "the full portfolio. The daily and 21-day VaR analyses elsewhere in "
+            "this report cover the full portfolio and use a shorter (280-day) "
+            "lookback, so the two analyses are NOT directly comparable."
+        ) if excluded_tickers_long else "")
     )
     dbox = Table([[Paragraph(disclaimer, sWarnBody)]], colWidths=[17*cm])
     dbox.setStyle(TableStyle([
@@ -1657,7 +1812,7 @@ def _build_1year_pdf(
         hlv = log(0.5) / log(psv) if 0 < psv < 1 else float("inf")
         hlv_str = f"{hlv:.1f}" if hlv != float("inf") else "∞"
 
-        sec("2.  Model Parameters  (Original 21-Day Fit vs. Variance-Targeted)")
+        sec(f"2.  Model Parameters  (Original {LOOKBACK_LONG}-Day Fit vs. Variance-Targeted)")
         story.append(_T(
             [
                 ["Parameter", "Original", "Adjusted (VT)"],
@@ -1665,17 +1820,18 @@ def _build_1year_pdf(
                 ["beta",              f"{be:.4f}",   f"{bv:.4f}"],
                 ["omega",             f"{garch_params['omega']:.6f}", f"{ov:.6f}"],
                 ["alpha + beta",      f"{ps:.4f}",   f"{psv:.4f}"],
+                ["mu (drift, %/day)", f"{garch_params['mu']:+.4f}%", "0 (zero-drift)"],
                 ["Long-run vol",      lr_str,        lrv_str],
                 ["Half-life (days)",  hl_str,        hlv_str],
             ],
             [6*cm, 5.5*cm, 5.5*cm],
         ))
     else:
-        sec("2.  Model Parameters  (Reused from 21-Day Fit — Not Refitted)")
+        sec(f"2.  Model Parameters  ({LOOKBACK_LONG}-Day Fit — Zero-Drift Simulation)")
         story.append(_T(
             [
                 ["Parameter", "Value"],
-                ["mu (daily mean)",      f"{garch_params['mu']:.6f}%"],
+                ["mu (fitted)",          f"{garch_params['mu']:.6f}%  (0 used in 240d sim)"],
                 ["omega",                f"{garch_params['omega']:.6f}"],
                 ["alpha (shock)",        f"{al:.4f}"],
                 ["beta (persistence)",   f"{be:.4f}"],
@@ -1784,10 +1940,10 @@ def _build_1year_pdf(
         "trades actively, so real portfolio composition will drift over a year.",
         "The covariance/correlation structure across holdings is assumed constant; "
         "correlations between NEPSE sectors can shift materially over a year.",
-        f"GARCH parameters were fitted on {LOOKBACK_DAYS} days of data — parameter "
+        f"GARCH parameters were fitted on {LOOKBACK_SHORT} days of data — parameter "
         "uncertainty compounds at longer horizons and is not reflected in the point estimate.",
         "The historical method has very few non-overlapping 240-day windows given "
-        f"{LOOKBACK_DAYS}-day data availability, so its empirical VaR estimate is noisy.",
+        f"{LOOKBACK_SHORT}-day data availability, so its empirical VaR estimate is noisy.",
     ]:
         story += [Paragraph(f"•  {line}", sBody), sp(0.05)]
 
@@ -1811,13 +1967,23 @@ def generate_1year_report(
     max_drawdown=None, max_drawdown_pct=None,
     today=None, portfolio_name=None,
     vt_params=None,
+    portfolio_value_total=None, excluded_value_long=None,
+    excluded_tickers_long=None, coverage_pct=None,
 ):
     """
-    1-year (240-day) VaR analysis. `pnl_1y` comes from a variance-targeted
-    240-day simulation when the original GARCH fit is near-integrated (see
-    fit_garch_long_horizon); `result` here is always the ORIGINAL, unadjusted
-    21-day fit — used only to report original persistence/vol/half-life and
-    to decide which estimate (GARCH vs Historical) is the reliable primary.
+    1-year (240-day) VaR analysis, run on the RESTRICTED long-history return
+    matrix (>= LOOKBACK_LONG rows/ticker — see load_returns_long), not the
+    280-day matrix used for daily/21-day VaR. `pnl_1y` comes from a zero-drift
+    240-day simulation (fitted t-MLE mu excluded — see simulate_garch_horizon),
+    with variance-targeted parameters when the long-matrix GARCH fit is
+    near-integrated (see fit_garch_long_horizon); `result` here is always the
+    ORIGINAL, unadjusted fit ON THE LONG MATRIX — used only to report original
+    persistence/vol/half-life and to decide which estimate (GARCH vs Historical)
+    is the reliable primary. `portfolio_value` is the value of the covered
+    (long-history) tickers only — `portfolio_value_total`, `excluded_value_long`,
+    `excluded_tickers_long`, `coverage_pct` describe what was left out, so the
+    report can disclose that this analysis is NOT directly comparable to the
+    daily/21-day VaR, which covers the full portfolio.
     Naive sqrt(240) scaling is computed ONLY as a labelled reference point —
     it is not used as an estimate anywhere in this analysis.
 
@@ -1911,14 +2077,29 @@ def generate_1year_report(
             print("  overstating tail risk relative to what has actually")
             print("  been observed historically. Weigh Historical VaR accordingly.")
 
+    excluded_tickers_long = excluded_tickers_long or []
+    excl_pct = (100 - coverage_pct) if coverage_pct is not None else None
+
     print(f"\n{dbl}")
     print("  1-YEAR VaR ANALYSIS  (99% Confidence, 240-Day)")
     print(f"{dbl}")
-    print(f"  Portfolio Value    : {_npr(portfolio_value)}")
+    print(f"  Portfolio Value    : {_npr(portfolio_value)}"
+          + (f"  (of {_npr(portfolio_value_total)} total)" if portfolio_value_total else ""))
+    if coverage_pct is not None:
+        print(f"  Portfolio Coverage : {coverage_pct:.1f}%  (720-day history required)")
+        if excluded_tickers_long:
+            excl_names = ", ".join(t for t, _ in excluded_tickers_long)
+            print(f"  Excluded           : {len(excluded_tickers_long)} ticker(s), "
+                  f"{_npr(excluded_value_long)} ({excl_pct:.1f}%) — {excl_names}")
+            print("  NOTE: This 1-year analysis is NOT directly comparable to the")
+            print("  daily/21-day VaR above, which covers the full portfolio.")
     if was_capped:
         print("  GARCH Parameters   : variance-targeted (persistence capped) for 240-day fit")
     else:
-        print("  GARCH Parameters   : same fitted model (not refitted)")
+        print("  GARCH Parameters   : same fitted variance dynamics (not refitted)")
+    mu_fit = vt_params.get("mu", mu)
+    print(f"  Drift Assumption   : zero drift (fitted mu = {mu_fit:+.4f}%/day excluded —")
+    print("                       t-MLE drift bias compounds over 240 days)")
     print(f"  Simulation Paths   : {N_SIMS:,}")
     print(f"  Horizon            : {HORIZON_1Y} trading days (~1 calendar year)")
     print(sep)
@@ -1996,6 +2177,10 @@ def generate_1year_report(
         daily_var=daily_var, garch_var_21d=garch_var_21d,
         max_drawdown=max_drawdown, max_drawdown_pct=max_drawdown_pct,
         chart_path=chart_path, output_path=pdf_path,
+        portfolio_value_total=portfolio_value_total,
+        excluded_value_long=excluded_value_long,
+        excluded_tickers_long=excluded_tickers_long,
+        coverage_pct=coverage_pct,
     )
 
     return {

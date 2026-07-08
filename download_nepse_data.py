@@ -28,11 +28,11 @@ BASE_URL      = "https://www.sharesansar.com"
 _SCRIPT_DIR   = Path(__file__).resolve().parent
 DATA_DIR      = _SCRIPT_DIR / "nepse_data"
 
-MIN_ROWS      = 320    # stop paginating once we have this many rows per ticker
+MIN_ROWS      = 720    # stop paginating once we have this many rows per ticker (~3 years)
 PAGE_SIZE     = 50     # max length the server accepts (menu: 10/20/50)
 DELAY_SEC     = 1.0    # pause between requests (be polite)
 MF_INDEX_ID   = 11     # NEPSE Mutual Fund sub-index id on sharesansar
-MF_DATE_DAYS  = 700    # calendar-day window for MF index download
+MF_DATE_DAYS  = 1150   # calendar-day window for MF index download (~3 yrs of trading days)
 
 CEMF_TICKERS = {"KEF", "C30MF", "MNMF1", "NICGF2", "CSY", "NICFC", "NIBLGF", "NIBSF2"}
 
